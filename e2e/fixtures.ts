@@ -8,6 +8,8 @@ import { en } from '../src/i18n/messages/en';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const APP_URL = 'http://localhost:9002';
+export const PACKAGED = process.env.E2E_PACKAGED === '1';
+const PACKAGED_EXE = path.join(projectRoot, 'dist_electron', 'win-unpacked', 'AnimeShelf.exe');
 
 export interface RunningApp {
   app: ElectronApplication;
@@ -38,9 +40,13 @@ export const test = base.extend<Fixtures>({
       for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
       // Set by some tools (e.g. VS Code extensions); Electron would start as plain Node.
       delete env.ELECTRON_RUN_AS_NODE;
-      Object.assign(env, { ANIMESHELF_USER_DATA: userDataDir, ANIMESHELF_E2E: '1', NODE_ENV: 'development' });
+      Object.assign(env, { ANIMESHELF_USER_DATA: userDataDir, ANIMESHELF_E2E: '1' });
 
-      const app = await electron.launch({ args: ['.'], cwd: projectRoot, env });
+      // E2E_PACKAGED=1: test the packaged app (dist_electron/win-unpacked, never an installer). It starts its own
+      // Next.js standalone server; LOCALAPPDATA also points to the test folder so nothing reaches the real install.
+      const app = PACKAGED
+        ? await electron.launch({ executablePath: PACKAGED_EXE, args: [], cwd: projectRoot, env: { ...env, LOCALAPPDATA: userDataDir } })
+        : await electron.launch({ args: ['.'], cwd: projectRoot, env: { ...env, NODE_ENV: 'development' } });
       const apiLog = await mockExternalApis(app.context());
       const window = await app.firstWindow();
       const running = { app, window, apiLog };

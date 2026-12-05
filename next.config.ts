@@ -1,6 +1,8 @@
 import type {NextConfig} from 'next';
 
 const nextConfig: NextConfig = {
+  // The packaged Electron app ships only .next/standalone (traced runtime files) instead of all node_modules.
+  output: 'standalone',
   images: {
     remotePatterns: [
       {

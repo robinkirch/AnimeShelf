@@ -1,11 +1,11 @@
 
 // Must stay the first import (see the file).
 import './userDataOverride';
-import { app, BrowserWindow, shell, Menu, ipcMain, dialog, session, safeStorage } from 'electron';
+import { app, BrowserWindow, shell, Menu, ipcMain, dialog, session, safeStorage, utilityProcess } from 'electron';
+import type { UtilityProcess } from 'electron';
 import * as path from 'path';
-import { fileURLToPath, parse } from 'url';
-import { createServer } from 'http';
-import nextServer from 'next';
+import { fileURLToPath } from 'url';
+import { get } from 'http';
 import * as database from './database.js';
 import { mainLogger, logFromRenderer } from './logger.js'; // Import logger
 import { setupAutoUpdater } from './updater';
@@ -23,7 +23,8 @@ if (!app.requestSingleInstanceLock()) {
 // Bundled by esbuild into electron/dist/ (main.js as ESM, preload.cjs as CommonJS).
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Project root in development, resources/app in the packaged app (contains .next, public, package.json).
+// Project root in development, resources/app in the packaged app (electron/dist, public, package.json).
+// The Next.js server lives in resources/standalone (see startNextServer).
 const appDir = app.getAppPath();
 
 const nextJsPort = 9002;
@@ -31,6 +32,7 @@ const nextJsPort = 9002;
 const nextJsHost = '127.0.0.1';
 
 let mainWindow: BrowserWindow | null;
+let nextProcess: UtilityProcess | null = null;
 
 mainLogger.info('Application starting...', { pid: process.pid, userData: app.getPath('userData') });
 
@@ -175,33 +177,74 @@ app.on('ready', async () => {
       mainLogger.info('Dev tools opened.');
     }
   } else {
-    mainLogger.info('Production mode detected. Preparing Next.js app.');
-    try {
-      // In development `next dev` runs separately (see electron:dev), so the server is only created here.
-      const nextApp = nextServer({ dev: false, dir: appDir });
-      const handle = nextApp.getRequestHandler();
-      await nextApp.prepare();
-      const server = createServer((req, res) => {
-        const parsedUrl = parse(req.url!, true);
-        handle(req, res, parsedUrl);
-      });
-      server.on('error', (err: NodeJS.ErrnoException) => {
-        mainLogger.error("HTTP Server error:", { error: err.message, code: err.code, stack: err.stack });
-        if (err.code === 'EADDRINUSE') {
-          dialog.showErrorBox('AnimeShelf', `Port ${nextJsPort} is already in use. Please close the other application (or another AnimeShelf instance) and try again.`);
-          app.quit();
-        }
-      });
-      server.listen(nextJsPort, nextJsHost, () => {
-        mainLogger.info(`Next.js server ready on http://localhost:${nextJsPort}`);
-        createWindow();
-      });
-    } catch (err: any) {
-        mainLogger.error("Error preparing Next.js app:", { error: err.message, stack: err.stack });
-        app.quit();
-    }
+    mainLogger.info('Production mode detected. Starting Next.js server.');
+    startNextServer();
   }
 });
+
+/** Resolves once the server answers HTTP requests (any status), rejects after `timeoutMs`. */
+function waitForServer(url: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const req = get(url, res => { res.resume(); resolve(); });
+      req.on('error', () => {
+        if (Date.now() > deadline) reject(new Error(`No response from ${url} within ${timeoutMs} ms`));
+        else setTimeout(attempt, 200);
+      });
+    };
+    attempt();
+  });
+}
+
+/**
+ * Packaged app: runs the Next.js standalone server (resources/standalone/server.js, only the traced runtime files
+ * instead of all node_modules) in a utility process. In development `next dev` runs separately (see electron:dev).
+ */
+function startNextServer() {
+  const serverDir = path.join(process.resourcesPath, 'standalone');
+  let ready = false;
+  let portInUse = false;
+
+  nextProcess = utilityProcess.fork(path.join(serverDir, 'server.js'), [], {
+    cwd: serverDir,
+    serviceName: 'AnimeShelf Next.js server',
+    stdio: 'pipe',
+    env: { ...process.env, NODE_ENV: 'production', PORT: String(nextJsPort), HOSTNAME: nextJsHost },
+  });
+  nextProcess.stdout?.on('data', (data: Buffer) => mainLogger.info('Next.js: ' + data.toString().trim()));
+  nextProcess.stderr?.on('data', (data: Buffer) => {
+    const text = data.toString();
+    if (text.includes('EADDRINUSE')) portInUse = true;
+    mainLogger.error('Next.js: ' + text.trim());
+  });
+  nextProcess.on('exit', code => {
+    mainLogger.error('Next.js server process exited.', { code, ready });
+    nextProcess = null;
+    if (app.isReady() && !isQuitting) {
+      dialog.showErrorBox('AnimeShelf', portInUse
+        ? `Port ${nextJsPort} is already in use. Please close the other application (or another AnimeShelf instance) and try again.`
+        : 'The internal server stopped unexpectedly. Please restart AnimeShelf.');
+      app.quit();
+    }
+  });
+
+  waitForServer(`http://${nextJsHost}:${nextJsPort}`, 60_000)
+    .then(() => {
+      ready = true;
+      mainLogger.info(`Next.js server ready on http://localhost:${nextJsPort}`);
+      createWindow();
+    })
+    .catch((err: Error) => {
+      mainLogger.error('Next.js server did not start.', { error: err.message });
+      if (!nextProcess) return; // exit handler already reported it
+      dialog.showErrorBox('AnimeShelf', 'The internal server did not start. Please restart AnimeShelf.');
+      app.quit();
+    });
+}
+
+let isQuitting = false;
+app.on('before-quit', () => { isQuitting = true; });
 
 app.on('second-instance', () => {
   mainLogger.info('Second instance started; focusing the existing window.');
@@ -228,6 +271,8 @@ app.on('activate', () => {
 });
 
 app.on('will-quit', () => {
+  isQuitting = true;
+  nextProcess?.kill();
   mainLogger.info('Application will quit. Closing database.');
   database.closeDb(); // Close DB connection when app quits
   mainLogger.info('Database closed. Exiting.');
